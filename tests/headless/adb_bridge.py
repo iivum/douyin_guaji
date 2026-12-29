@@ -96,10 +96,14 @@ class VirtualAdbBridge:
         if not args:
             return {"returncode": 1, "stderr": "missing adb command\n"}
 
+        if args[0] == "version":
+            return {"returncode": 0, "stdout": "Android Debug Bridge version 1.0.41\n"}
+
         if args[0] == "devices":
             lines = ["List of devices attached"]
             for serial in self.device_order:
-                lines.append(f"{serial}\tdevice")
+                dev = self.devices[serial]
+                lines.append(f"{serial}\t{dev.adb_state}")
             return {"returncode": 0, "stdout": "\n".join(lines) + "\n"}
 
         if args[0] != "-s" or len(args) < 3:
@@ -130,6 +134,12 @@ class VirtualAdbBridge:
     def _handle_shell(self, dev: VirtualAndroidDevice, scmd: List[str]):
         if scmd == ["getprop", "ro.product.device"]:
             return {"returncode": 0, "stdout": dev.model + "\n"}
+        if scmd == ["getprop", "ro.product.model"]:
+            return {"returncode": 0, "stdout": dev.model + "\n"}
+        if scmd == ["getprop", "ro.product.manufacturer"]:
+            return {"returncode": 0, "stdout": dev.manufacturer + "\n"}
+        if scmd == ["getprop", "ro.product.brand"]:
+            return {"returncode": 0, "stdout": dev.brand + "\n"}
         if scmd == ["wm", "size"]:
             return {"returncode": 0, "stdout": dev.get_wm_size_output()}
         if scmd == ["dumpsys", "battery"]:
@@ -157,13 +167,21 @@ class VirtualAdbBridge:
             raw_joined = " ".join(scmd[2:])
             try:
                 parts = shlex.split(raw_joined)
-                text = " ".join(parts)
+                raw_unquoted = " ".join(parts)
             except ValueError:
-                text = raw_joined
-            dev.input_text(text)
+                raw_unquoted = raw_joined
+            decoded = raw_unquoted.replace("%s", " ")
+            dev.input_text(decoded, raw_text=raw_unquoted)
             return {"returncode": 0}
         if scmd == ["pm", "list", "packages"]:
-            return {"returncode": 0, "stdout": f"package:com.android.settings\npackage:{dev.package_name}\n"}
+            return {
+                "returncode": 0,
+                "stdout": (
+                    "package:com.android.settings\n"
+                    "package:com.ss.android.ugc.aweme.plugin\n"
+                    f"package:{dev.package_name}\n"
+                ),
+            }
         if scmd[:2] == ["dumpsys", "package"] and len(scmd) == 3:
             pkg = scmd[2]
             if pkg == dev.package_name:

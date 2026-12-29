@@ -1,6 +1,8 @@
 import ast
+import contextlib
 from datetime import datetime
 import inspect
+import io
 import json
 import os
 import py_compile
@@ -9,15 +11,17 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from PIL import Image
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+import config_manager
 from Underlying_Operations import underlying_operations
 from douyin_fudai import Tee, fudai_analyse
-from douyin_guaji import fudai_guaji
+from douyin_guaji import fudai_guaji, main as cli_main
 from tests.headless import (
     DouyinScreenRenderer,
     PixelVerifiedOCR,
@@ -52,7 +56,11 @@ def _make_harness(
     if config_overrides:
         with open(cfg_dst, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        cfg.update(config_overrides)
+        for k, v in config_overrides.items():
+            if k == "settings" and isinstance(v, dict) and isinstance(cfg.get("settings"), dict):
+                cfg["settings"].update(v)
+            else:
+                cfg[k] = v
         with open(cfg_dst, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=4, ensure_ascii=False)
 
@@ -85,21 +93,72 @@ def _make_harness(
 class TestLayer1StaticAndContracts(unittest.TestCase):
     def test_py_compile_all_entrypoints(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for name in ("Underlying_Operations.py", "douyin_fudai.py", "douyin_guaji.py"):
+            for name in ("config_manager.py", "Underlying_Operations.py", "douyin_fudai.py", "douyin_guaji.py"):
                 src = os.path.join(REPO_ROOT, name)
                 cfile = os.path.join(tmp, name + "c")
                 py_compile.compile(src, cfile=cfile, doraise=True)
 
     def test_config_json_schema(self):
         cfg_path = os.path.join(REPO_ROOT, "config.json")
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
+        res = config_manager.validate_config(cfg_path)
+        self.assertTrue(res["ok"], res["errors"])
+        cfg = res["config"]
         for key in ("contains_want", "contains_not_want", "video_comment"):
             self.assertIn(key, cfg)
             self.assertIsInstance(cfg[key], list)
             self.assertTrue(all(isinstance(x, str) for x in cfg[key]))
-        self.assertIn("device_offsets", cfg)
         self.assertIsInstance(cfg["device_offsets"], dict)
+        self.assertIsInstance(cfg["device_nicknames"], dict)
+        self.assertIsInstance(cfg["settings"], dict)
+
+    def test_config_manager_and_hygiene_files(self):
+        self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, "requirements.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, ".gitignore")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 旧版 4 字段配置无损合并与升级
+            legacy_path = os.path.join(tmp, "legacy.json")
+            with open(legacy_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "contains_want": ["鱼竿"],
+                        "contains_not_want": ["钻石"],
+                        "video_comment": ["nice"],
+                        "device_offsets": {"DEV1": -10},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            merged = config_manager.load_full_config(legacy_path)
+            self.assertEqual(merged["settings"]["wait_minutes"], 15)
+            self.assertEqual(merged["device_nicknames"], {})
+            upg = config_manager.init_or_upgrade_config(legacy_path)
+            self.assertEqual(upg["action"], "upgraded")
+            self.assertEqual(config_manager.load_full_config(legacy_path)["device_offsets"]["DEV1"], -10)
+            self.assertEqual(config_manager.load_full_config(legacy_path)["contains_want"], ["鱼竿"])
+
+            # 新建配置
+            fresh_path = os.path.join(tmp, "fresh.json")
+            created = config_manager.init_or_upgrade_config(fresh_path)
+            self.assertEqual(created["action"], "created")
+            self.assertTrue(config_manager.validate_config(fresh_path)["ok"])
+
+            # JSON 错误附带行列号
+            bad_path = os.path.join(tmp, "bad.json")
+            with open(bad_path, "w", encoding="utf-8") as f:
+                f.write('{\n  "contains_want": [\n}\n')
+            with self.assertRaises(config_manager.ConfigError) as ctx:
+                config_manager.load_full_config(bad_path)
+            self.assertIsNotNone(ctx.exception.line)
+            self.assertIsNotNone(ctx.exception.col)
+
+            # 越界值校验报错
+            invalid_path = os.path.join(tmp, "invalid.json")
+            with open(invalid_path, "w", encoding="utf-8") as f:
+                json.dump({"settings": {"wait_minutes": 0, "min_battery_level": 99, "night_rest_start_hour": 25}}, f)
+            v_res = config_manager.validate_config(invalid_path)
+            self.assertFalse(v_res["ok"])
+            self.assertGreaterEqual(len(v_res["errors"]), 3)
 
     def test_target_pic_templates_valid_images(self):
         tdir = os.path.join(REPO_ROOT, "target_pic")
@@ -315,6 +374,123 @@ class TestLayer2FakeAdbProtocol(unittest.TestCase):
                 analyser.close()
                 bridge.stop()
 
+    def test_select_device_states_mdns_emulator_and_preferred(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            devices = [
+                VirtualAndroidDevice(serial="UNAUTH01", adb_state="unauthorized"),
+                VirtualAndroidDevice(serial="OFFLINE01", adb_state="offline"),
+                VirtualAndroidDevice(serial="adb-R5CT123-xyz._adb-tls-connect._tcp", model="S24", brand="samsung"),
+                VirtualAndroidDevice(serial="emulator-5554", model="sdk_gphone64", brand="google"),
+            ]
+            # 直接回车默认选择第 1 台就绪设备（mDNS），并打印 unauthorized/offline 提示
+            buf = io.StringIO()
+            bridge, _clock, _reg, _ocr, op, analyser, _cfg, _pic = _make_harness(
+                tmp, devices, input_fn=lambda: ""
+            )
+            try:
+                listed = op.list_devices()
+                self.assertEqual(
+                    [(d["serial"], d["state"]) for d in listed],
+                    [
+                        ("UNAUTH01", "unauthorized"),
+                        ("OFFLINE01", "offline"),
+                        ("adb-R5CT123-xyz._adb-tls-connect._tcp", "device"),
+                        ("emulator-5554", "device"),
+                    ],
+                )
+                with contextlib.redirect_stdout(buf):
+                    selected = op.select_device(
+                        device_nicknames={"adb-R5CT123-xyz._adb-tls-connect._tcp": "主力机"}
+                    )
+                self.assertEqual(selected, "adb-R5CT123-xyz._adb-tls-connect._tcp")
+                out = buf.getvalue()
+                self.assertIn("未授权", out)
+                self.assertIn("离线", out)
+                self.assertIn("主力机", out)
+
+                # 指定设备命中与缺失
+                self.assertEqual(op.select_device(preferred_device="emulator-5554"), "emulator-5554")
+                self.assertFalse(op.select_device(preferred_device="MISSING_DEV"))
+
+                # 输入 q 取消选择
+                op._input_fn = lambda: "q"
+                self.assertFalse(op.select_device())
+            finally:
+                analyser.close()
+                bridge.stop()
+
+    def test_override_size_input_text_and_package_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = VirtualAndroidDevice(
+                serial="OVRDEV01",
+                width=1080,
+                height=2400,
+                override_size=(720, 1600),
+                package_name="com.ss.android.ugc.aweme",
+            )
+            bridge, _clock, _reg, _ocr, op, analyser, _cfg, _pic = _make_harness(tmp, [dev])
+            try:
+                self.assertEqual(op.get_device_resolution(dev.serial), (720, 1600))
+                op.input_text(dev.serial, "hello world")
+                self.assertEqual(dev.raw_typed_texts, ["hello%sworld"])
+                self.assertEqual(dev.typed_texts, ["hello world"])
+                self.assertEqual(op.get_douyin_package_name(dev.serial), "com.ss.android.ugc.aweme")
+            finally:
+                analyser.close()
+                bridge.stop()
+
+    def test_paddleocr_2x_and_3x_compatibility(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = VirtualAndroidDevice()
+            bridge, _clock, _reg, _ocr, op, analyser, _cfg, pic_dir = _make_harness(tmp, [dev])
+            try:
+                # 直接构造临时灰度图用于 analyse_pic_word
+                sample_path = os.path.join(pic_dir, "sample.png")
+                Image.new("RGB", (100, 40), (255, 255, 255)).save(sample_path)
+
+                class _Engine2x:
+                    def ocr(self, _img):
+                        return [[[[0, 0], ("你好", 0.99)], [[1, 0], ("福袋", 0.98)]]]
+
+                class _Engine3xDict:
+                    def ocr(self, img):
+                        if getattr(img, "mode", None) != "RGB":
+                            raise ValueError("expect RGB")
+                        return [{"rec_texts": ["新版", "OCR"]}]
+
+                class _Engine3xResDict:
+                    def ocr(self, _img):
+                        return [{"res": {"rec_texts": ["嵌套", "结果"]}}]
+
+                class _ResultObj:
+                    rec_texts = ["对象", "文本"]
+
+                class _Engine3xPredictOnly:
+                    def predict(self, img):
+                        self.last_mode = getattr(img, "mode", None)
+                        return [_ResultObj()]
+
+                op.ocr = _Engine2x()
+                self.assertEqual(op.analyse_pic_word("sample"), "你好福袋")
+
+                op.ocr = _Engine3xDict()
+                self.assertEqual(op.analyse_pic_word("sample"), "新版OCR")
+
+                op.ocr = _Engine3xResDict()
+                self.assertEqual(op.analyse_pic_word("sample"), "嵌套结果")
+
+                pred_engine = _Engine3xPredictOnly()
+                op.ocr = pred_engine
+                self.assertEqual(op.analyse_pic_word("sample"), "对象文本")
+                self.assertEqual(pred_engine.last_mode, "RGB")
+
+                # 直接验证 extract_ocr_content 覆盖空值与混合列表
+                self.assertEqual(op.extract_ocr_content(None), "")
+                self.assertEqual(op.extract_ocr_content([None, {"rec_texts": ["A", "", "B"]}]), "AB")
+            finally:
+                analyser.close()
+                bridge.stop()
+
 
 class TestLayer3PixelDetectorsAndOcrMetaVerification(unittest.TestCase):
     def test_meta_negative_ocr_and_hitbox_checks(self):
@@ -448,6 +624,66 @@ class TestLayer3PixelDetectorsAndOcrMetaVerification(unittest.TestCase):
                 self.assertFalse(analyser.check_contain("鱼竿 店铺红包", current_hour=14))
                 self.assertFalse(analyser.check_contain("普通神秘礼物", current_hour=14))
                 self.assertFalse(analyser.check_contain("店铺红包", current_hour=3))
+            finally:
+                analyser.close()
+                bridge.stop()
+
+    def test_slider_captcha_multi_resolution(self):
+        for width, height in ((720, 1600), (1080, 2400), (1440, 3200)):
+            with self.subTest(resolution=f"{width}x{height}"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    room = RoomSpec(has_fudai=False, robot_kind="slide", robot_slider_distance=260)
+                    dev = VirtualAndroidDevice(
+                        serial=f"SLIDE{width}X{height}",
+                        width=width,
+                        height=height,
+                        rooms=[room],
+                    )
+                    bridge, _clock, _reg, _ocr, op, analyser, _cfg, _pic = _make_harness(tmp, [dev])
+                    try:
+                        analyser.device_id = dev.serial
+                        analyser.resolution_ratio_x, analyser.resolution_ratio_y = op.get_device_resolution(dev.serial)
+                        op.get_screenshot(dev.serial)
+                        self.assertTrue(analyser.deal_robot_analyse())
+                        self.assertEqual(dev.scene, "LIVE_ROOM")
+                        self.assertTrue(
+                            any(a["action"] == "swipe" and a["result"] == "slider_unlocked" for a in dev.action_log)
+                        )
+                    finally:
+                        analyser.close()
+                        bridge.stop()
+
+    def test_16x9_clamping_and_out_of_bounds_cut_pic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            room = RoomSpec(has_fudai=True, top_y=1000)
+            dev = VirtualAndroidDevice(
+                serial="RATIO16X9",
+                width=1080,
+                height=1920,
+                rooms=[room],
+                initial_scene="FUDAI_DETAIL",
+            )
+            bridge, _clock, _reg, _ocr, op, analyser, _cfg, pic_dir = _make_harness(tmp, [dev])
+            try:
+                analyser.device_id = dev.serial
+                analyser.resolution_ratio_x, analyser.resolution_ratio_y = op.get_device_resolution(dev.serial)
+                op.get_screenshot(dev.serial)
+                top_y = analyser.find_fudai_detail_top_y()
+                self.assertIsNotNone(top_y)
+
+                dev.scene = "LIVE_ROOM"
+                self.assertIsNot(analyser.check_have_fudai(), None)
+
+                dev.scene = "ZHIBO_LIST"
+                self.assertTrue(analyser.check_zhibo_list_have_zhibo())
+
+                # 越界裁剪必须自动钳制而不抛出 IndexError 或空图异常
+                self.assertTrue(op.cut_pic(left_up=(-50, -50), right_down=(2000, 3000), name="clamped"))
+                with Image.open(os.path.join(pic_dir, "clamped.png")) as im:
+                    self.assertEqual(im.size, (1080, 1920))
+                self.assertTrue(op.cut_pic(left_up=(1500, 2500), right_down=(1600, 2600), name="clamped_edge"))
+                with Image.open(os.path.join(pic_dir, "clamped_edge.png")) as im:
+                    self.assertEqual(im.size, (1, 1))
             finally:
                 analyser.close()
                 bridge.stop()
@@ -785,6 +1021,309 @@ class TestLayer4EndToEndFlows(unittest.TestCase):
                 self.assertEqual(dev.scene, "LIVE_ROOM")
             finally:
                 analyser.close()
+                bridge.stop()
+
+    def test_wait_times_switch_and_iqoo_stop_charging(self):
+        # needswitch=False 时连续 4 轮无福袋递增 stats['wait_times'] 并触发切房
+        with tempfile.TemporaryDirectory() as tmp:
+            rooms = [RoomSpec(has_fudai=False), RoomSpec(has_fudai=False)]
+            dev = VirtualAndroidDevice(rooms=rooms)
+            bridge, _clock, _reg, _ocr, _op, analyser, _cfg, _pic = _make_harness(tmp, [dev])
+            try:
+                stats = analyser.fudai_choujiang(dev.serial, needswitch=False, wait_minutes=15, max_iterations=4)
+                self.assertEqual(stats["wait_times"], 0)
+                self.assertEqual(stats["swipe_times"], 1)
+                self.assertEqual(stats["room_switches"], 1)
+                self.assertTrue(any(a["action"] == "swipe" and a["result"] == "switched_live_room" for a in dev.action_log))
+            finally:
+                analyser.close()
+                bridge.stop()
+
+        # 非硬编码序列号 + brand=iQOO 在 720x1600 上自动检测并按缩放坐标关闭停止充电弹窗
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = VirtualAndroidDevice(
+                serial="IQOO720P01",
+                brand="iQOO",
+                manufacturer="vivo",
+                width=720,
+                height=1600,
+                rooms=[RoomSpec(closed=True, guess_like=True, stop_charging=True)],
+                initial_scene="ZHIBO_LIST",
+            )
+            bridge, _clock, _reg, _ocr, op, analyser, _cfg, _pic = _make_harness(tmp, [dev])
+            try:
+                analyser.device_id = dev.serial
+                analyser.device_info = op.get_device_info(dev.serial)
+                analyser.resolution_ratio_x, analyser.resolution_ratio_y = op.get_device_resolution(dev.serial)
+                self.assertTrue(analyser._should_check_stop_charging())
+                self.assertTrue(analyser.into_zhibo_from_list(max_attempts=2))
+                self.assertFalse(dev.current_room.stop_charging)
+                self.assertEqual(dev.scene, "LIVE_ROOM")
+                # 确认点击坐标已按 720x1600 缩放 (360, 1435)，而非写死的 (540, 2153)
+                # into_zhibo_from_list 在 ZHIBO_LIST 场景下关闭停止充电弹窗
+                coords = [
+                    (a["x"], a["y"]) for a in dev.action_log
+                    if a["action"] == "tap" and a["hit"] and a["scene"] == "ZHIBO_LIST"
+                ]
+                self.assertIn((360, 1435), coords)
+                self.assertNotIn((540, 2153), coords)
+            finally:
+                analyser.close()
+                bridge.stop()
+
+    def test_custom_settings_night_battery_and_no_fudai_debug_pic(self):
+        # 关闭夜间休息后 03:00 正常参与抽奖
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = VirtualAndroidDevice(rooms=[RoomSpec(has_fudai=True, draw_result="no_win", countdown_text="00:25")])
+            bridge, clock, _reg, _ocr, _op, analyser, _cfg, _pic = _make_harness(
+                tmp,
+                [dev],
+                start_dt=datetime(2026, 6, 1, 3, 0, 0),
+                config_overrides={"settings": {"night_rest_enabled": False}},
+            )
+            try:
+                stats = analyser.fudai_choujiang(dev.serial, needswitch=False, wait_minutes=15, max_iterations=1)
+                self.assertNotIn(5 * 3600.0, clock.sleep_history)
+                self.assertEqual(clock.now().hour, 3)
+                self.assertEqual(stats["participated"], 1)
+            finally:
+                analyser.close()
+                bridge.stop()
+
+        # 自定义电量阈值与等待时长 + 瞬态电量读取失败容错
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = VirtualAndroidDevice(battery_level=45, rooms=[RoomSpec(countdown_text="00:25")])
+            bridge, clock, _reg, _ocr, op, analyser, _cfg, _pic = _make_harness(
+                tmp,
+                [dev],
+                config_overrides={"settings": {"min_battery_level": 50, "low_battery_wait_seconds": 600}},
+            )
+            try:
+                analyser.device_id = dev.serial
+                self.assertFalse(analyser.deal_battery_level(max_checks=1))
+                self.assertIn(600.0, clock.sleep_history)
+                self.assertEqual(dev.scene, "ZHIBO_LIST")
+
+                with mock.patch.object(op, "get_ballery_level", side_effect=ValueError("malformed dumpsys")):
+                    self.assertTrue(analyser.deal_battery_level())
+            finally:
+                analyser.close()
+                bridge.stop()
+
+        # handle_no_fudai_time 保存 *_no_fudai.png 且不误打印“中奖了”
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = VirtualAndroidDevice(rooms=[RoomSpec(has_fudai=False)])
+            bridge, clock, _reg, _ocr, _op, analyser, _cfg, pic_dir = _make_harness(tmp, [dev])
+            buf = io.StringIO()
+            try:
+                analyser.last_find_fudai_time = clock.time() - 1900
+                with contextlib.redirect_stdout(buf):
+                    analyser.fudai_choujiang(dev.serial, needswitch=False, wait_minutes=15, max_iterations=1)
+                debug_pngs = [f for f in os.listdir(pic_dir) if f.endswith("_no_fudai.png")]
+                self.assertEqual(len(debug_pngs), 1)
+                self.assertNotIn("中奖了", buf.getvalue())
+            finally:
+                analyser.close()
+                bridge.stop()
+
+    def test_rich_stats_and_format_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rooms = [
+                RoomSpec(prize_text="店铺红包", countdown_text="00:25"),
+                RoomSpec(prize_text="碳素鱼竿", countdown_text="00:10"),
+                RoomSpec(prize_text="碳素鱼竿", draw_result="no_win", countdown_text="00:25"),
+                RoomSpec(prize_text="碳素鱼竿", draw_result="coupon", countdown_text="00:25"),
+                RoomSpec(prize_text="碳素鱼竿", draw_result="win", countdown_text="00:25"),
+            ]
+            dev = VirtualAndroidDevice(serial="STATSDEV01", rooms=rooms)
+            bridge, _clock, _reg, _ocr, _op, analyser, _cfg, _pic = _make_harness(
+                tmp, [dev], config_overrides={"device_nicknames": {"STATSDEV01": "测试机"}}
+            )
+            try:
+                stats = analyser.fudai_choujiang(dev.serial, needswitch=True, wait_minutes=10, max_iterations=5)
+                self.assertEqual(stats["iterations"], 5)
+                self.assertEqual(stats["fudai_found"], 5)
+                self.assertEqual(stats["participated"], 3)
+                self.assertEqual(stats["wins"], 1)
+                self.assertEqual(stats["no_wins"], 1)
+                self.assertEqual(stats["coupons"], 1)
+                self.assertEqual(stats["skipped_unwanted"], 1)
+                self.assertEqual(stats["skipped_countdown"], 1)
+                self.assertEqual(stats["room_switches"], 5)
+                summary = analyser.format_summary()
+                self.assertIn("测试机(STATSDEV01)", summary)
+                self.assertIn("识别福袋: 5 | 参与抽奖: 3", summary)
+                self.assertIn("中奖: 1 | 未中奖: 1 | 优惠券: 1", summary)
+            finally:
+                analyser.close()
+                bridge.stop()
+
+    def test_cli_main_flags_interactive_and_keyboard_interrupt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d1 = VirtualAndroidDevice(
+                serial="CLIDEV01",
+                model="Mi14",
+                brand="Xiaomi",
+                battery_level=88,
+                rooms=[RoomSpec(draw_result="no_win", countdown_text="00:25")],
+            )
+            d2 = VirtualAndroidDevice(
+                serial="CLIDEV02",
+                model="Mate60",
+                brand="HUAWEI",
+                battery_level=76,
+                rooms=[RoomSpec(draw_result="no_win", countdown_text="00:25")],
+            )
+            bridge, _clock, _reg, _ocr, op, base_analyser, cfg_path, _pic = _make_harness(tmp, [d1, d2])
+            base_analyser.close()
+            try:
+                op_factory = lambda _args: op
+
+                def make_analyser(injected_op, cfg_p, args):
+                    return fudai_analyse(
+                        operation=injected_op,
+                        config_path=cfg_p,
+                        enable_tee=not args.no_log,
+                        log_dir=args.log_dir,
+                    )
+
+                # --version
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    with self.assertRaises(SystemExit) as exc:
+                        cli_main(["--version"])
+                self.assertEqual(exc.exception.code, 0)
+                self.assertIn("V4.4+", buf.getvalue())
+
+                # --init-config (新建 -> 已是最新)
+                new_cfg = os.path.join(tmp, "init_cfg.json")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(cli_main(["--init-config", "-c", new_cfg]), 0)
+                self.assertIn("已创建", buf.getvalue())
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(cli_main(["--init-config", "-c", new_cfg]), 0)
+                self.assertIn("已是最新", buf.getvalue())
+
+                # --list-devices
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(
+                        cli_main(["--list-devices", "-c", cfg_path], operation_factory=op_factory),
+                        0,
+                    )
+                self.assertIn("CLIDEV01", buf.getvalue())
+                self.assertIn("CLIDEV02", buf.getvalue())
+                self.assertIn("1080x2400", buf.getvalue())
+                self.assertIn("88%", buf.getvalue())
+
+                # --doctor (OK=0, 损坏配置=1)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(
+                        cli_main(["--doctor", "-c", cfg_path], operation_factory=op_factory),
+                        0,
+                    )
+                self.assertIn("PASS", buf.getvalue())
+
+                broken_cfg = os.path.join(tmp, "broken.json")
+                with open(broken_cfg, "w", encoding="utf-8") as f:
+                    f.write("{broken")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(
+                        cli_main(["--doctor", "-c", broken_cfg], operation_factory=op_factory),
+                        1,
+                    )
+                self.assertIn("FAIL", buf.getvalue())
+
+                # 参数直连运行 + --no-log 不生成日志文件
+                log_dir = os.path.join(tmp, "cli_logs")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main(
+                        [
+                            "--device", "CLIDEV01",
+                            "--switch",
+                            "--wait-minutes", "10",
+                            "--max-iterations", "1",
+                            "--no-log",
+                            "--log-dir", log_dir,
+                            "-c", cfg_path,
+                        ],
+                        operation_factory=op_factory,
+                        analyser_factory=make_analyser,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertFalse(os.path.exists(log_dir))
+                self.assertIn("挂机运行统计", buf.getvalue())
+                self.assertIn("参与抽奖: 1", buf.getvalue())
+                self.assertIn("未中奖: 1", buf.getvalue())
+                self.assertTrue(any(a["action"] == "swipe" and a["result"] == "switched_live_room" for a in d1.action_log))
+
+                # --interactive 取消启动
+                cancel_answers = iter(["1", "n", "", "n"])
+                op._input_fn = lambda: next(cancel_answers)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main(
+                        ["--interactive", "--no-log", "-c", cfg_path],
+                        operation_factory=op_factory,
+                        analyser_factory=make_analyser,
+                        input_fn=op._input_fn,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertIn("已取消启动", buf.getvalue())
+
+                # --interactive 确认启动
+                ok_answers = iter(["2", "y", "12", "y"])
+                op._input_fn = lambda: next(ok_answers)
+                captured = {}
+
+                def capture_analyser(injected_op, cfg_p, args):
+                    inst = make_analyser(injected_op, cfg_p, args)
+                    orig_fn = inst.fudai_choujiang
+
+                    def wrapped(dev_id="", needswitch=False, wait_minutes=15, max_iterations=None, stop_condition=None):
+                        captured["args"] = (dev_id, needswitch, wait_minutes)
+                        return orig_fn(dev_id, needswitch, wait_minutes, max_iterations=1, stop_condition=stop_condition)
+
+                    inst.fudai_choujiang = wrapped
+                    return inst
+
+                rc = cli_main(
+                    ["--interactive", "--no-log", "-c", cfg_path],
+                    operation_factory=op_factory,
+                    analyser_factory=capture_analyser,
+                    input_fn=op._input_fn,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured["args"], ("CLIDEV02", True, 12))
+
+                # KeyboardInterrupt 优雅退出返回 0 并打印摘要
+                def interrupt_analyser(injected_op, cfg_p, args):
+                    inst = make_analyser(injected_op, cfg_p, args)
+
+                    def raise_interrupt(*_a, **_kw):
+                        inst.device_id = "CLIDEV01"
+                        inst.last_stats = {"iterations": 3, "participated": 2, "wins": 1, "start_time": injected_op.now_time()}
+                        raise KeyboardInterrupt()
+
+                    inst.fudai_choujiang = raise_interrupt
+                    return inst
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main(
+                        ["--device", "CLIDEV01", "--no-log", "-c", cfg_path],
+                        operation_factory=op_factory,
+                        analyser_factory=interrupt_analyser,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertIn("收到中断信号", buf.getvalue())
+                self.assertIn("主循环轮次: 3", buf.getvalue())
+            finally:
                 bridge.stop()
 
 

@@ -38,5 +38,27 @@
     ],
     "device_offsets": {
         "XXXXXXX": -50
+    },
+    "device_nicknames": {},
+    "settings": {
+        "need_switch": false,
+        "wait_minutes": 15,
+        "min_battery_level": 30,
+        "low_battery_wait_seconds": 1800,
+        "night_rest_enabled": true,
+        "night_rest_start_hour": 1,
+        "night_rest_end_hour": 7,
+        "night_wake_hour": 8,
+        "no_fudai_reset_seconds": 1800,
+        "no_fudai_wait_rounds_before_switch": 4,
+        "log_dir": "logs",
+        "save_logs": true,
+        "stop_charging_brands": [
+            "vivo",
+            "iqoo"
+        ],
+        "stop_charging_devices": [
+            "000002f4ad09ad6e"
+        ]
     }
 }

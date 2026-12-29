@@ -5,6 +5,7 @@ import time
 from PIL import Image
 from datetime import datetime
 from Underlying_Operations import underlying_operations
+from config_manager import DEFAULT_SETTINGS, load_full_config
 import json
 
 """
@@ -20,8 +21,14 @@ class Tee(object):
 
     def write(self, obj):
         for f in self.files:
-            f.write(obj)
-            f.flush()
+            try:
+                f.write(obj)
+                f.flush()
+            except UnicodeEncodeError:
+                enc = getattr(f, 'encoding', None) or 'utf-8'
+                safe_obj = str(obj).encode(enc, errors='replace').decode(enc, errors='replace')
+                f.write(safe_obj)
+                f.flush()
 
     def flush(self):
         for f in self.files:
@@ -31,8 +38,9 @@ class Tee(object):
 class fudai_analyse:
     """福袋抽奖相关操作类"""
 
-    def __init__(self, operation=None, config_path=None, log_path=None, enable_tee=True):
+    def __init__(self, operation=None, config_path=None, log_path=None, enable_tee=True, log_dir=None):
         self.device_id = 'xxxxxxxx'
+        self.device_info = {}
         self.y_pianyi = 0  # 应用于不同型号手机，图标相对屏幕的高度位置有偏差
         self.resolution_ratio_x = 1080
         self.resolution_ratio_y = 2400
@@ -40,26 +48,104 @@ class fudai_analyse:
         self.pic_dir = self.operation.pic_dir
         base_dir = os.path.dirname(os.path.abspath(__file__))
         self.config_path = config_path if config_path is not None else os.path.join(base_dir, "config.json")
+        cfg = load_full_config(self.config_path)
+        self.contains_not_want = cfg.get("contains_not_want", [])
+        self.contains_want = cfg.get("contains_want", [])
+        self.video_comments = cfg.get("video_comment", [])
+        offsets = cfg.get("device_offsets", {})
+        self.device_offsets = offsets if isinstance(offsets, dict) else {}
+        nicknames = cfg.get("device_nicknames", {})
+        self.device_nicknames = nicknames if isinstance(nicknames, dict) else {}
+        settings = dict(DEFAULT_SETTINGS)
+        if isinstance(cfg.get("settings"), dict):
+            settings.update(cfg["settings"])
+        self.settings = settings
+        self.log_path = None
+        self.last_stats = None
+
         self._orig_stdout = sys.stdout
         self._tee = None
         self.log_file = None
-        if enable_tee:
+        should_log = enable_tee and (log_path is not None or bool(self.settings.get("save_logs", True)))
+        if should_log:
             if log_path is None:
                 timepic = self.operation.clock.now().strftime('%Y-%m-%d-%H-%M')
-                log_path = timepic + '.log'
+                target_log_dir = log_dir if log_dir is not None else os.path.join(base_dir, self.settings.get("log_dir", "logs"))
+                os.makedirs(target_log_dir, exist_ok=True)
+                log_path = os.path.join(target_log_dir, timepic + '.log')
+            else:
+                parent = os.path.dirname(os.path.abspath(log_path))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+            self.log_path = log_path
             self.log_file = open(log_path, 'w', encoding='utf-8')
             self._tee = Tee(sys.stdout, self.log_file)
             sys.stdout = self._tee
         self.last_find_fudai_time = 0.0
         self.last_refresh_zhibo_list_time = 0.0
-        self.contains_not_want = self.operation.load_config(self.config_path, "contains_not_want")
-        self.contains_want = self.operation.load_config(self.config_path, "contains_want")
-        self.video_comments = self.operation.load_config(self.config_path, "video_comment")
-        offsets = self.operation.load_config(self.config_path, "device_offsets")
-        self.device_offsets = offsets if isinstance(offsets, dict) else {}
         self.current_page_type = 1
         self.page_name = {1: "直播间页", 2: "关注的正在直播列表页", 3: "个人中心关注页", 4: "订单支付完成页",
                           5: "首页-个人中心", 6: "首页-内容推荐", 7: "下单页"}
+
+    def device_label(self, device_id=None):
+        """返回带昵称的设备显示名称。"""
+        dev_id = self.device_id if device_id is None else device_id
+        nick = self.device_nicknames.get(dev_id)
+        return f"{nick}({dev_id})" if nick else str(dev_id)
+
+    def _clamp_xy(self, x, y, width, height):
+        return (
+            max(0, min(int(x), max(0, width - 1))),
+            max(0, min(int(y), max(0, height - 1))),
+        )
+
+    def _should_check_stop_charging(self):
+        devices = self.settings.get("stop_charging_devices", [])
+        if self.device_id in devices:
+            return True
+        brands = [str(b).strip().lower() for b in self.settings.get("stop_charging_brands", []) if b]
+        if not brands or not isinstance(self.device_info, dict):
+            return False
+        dev_brands = [
+            str(self.device_info.get("brand", "")).strip().lower(),
+            str(self.device_info.get("manufacturer", "")).strip().lower(),
+        ]
+        return any(db and any(b in db for b in brands) for db in dev_brands)
+
+    def _is_night_rest_hour(self, current_hour):
+        if not self.settings.get("night_rest_enabled", True):
+            return False
+        start = int(self.settings.get("night_rest_start_hour", 1))
+        end = int(self.settings.get("night_rest_end_hour", 7))
+        if start <= end:
+            return start <= current_hour <= end
+        return current_hour >= start or current_hour <= end
+
+    def _night_wait_hours(self, current_hour):
+        wake = int(self.settings.get("night_wake_hour", 8))
+        diff = (wake - current_hour) % 24
+        return diff if diff > 0 else 1
+
+    def format_summary(self, stats=None):
+        """生成可读的会话统计摘要文本。"""
+        s = self.last_stats if stats is None else stats
+        if not s:
+            return "暂无运行统计数据。"
+        elapsed = max(0, int(round(self.operation.now_time() - s.get("start_time", self.operation.now_time()))))
+        mins, secs = divmod(elapsed, 60)
+        hours, mins = divmod(mins, 60)
+        lines = [
+            "========== 挂机运行统计 ==========",
+            f"设备: {self.device_label()}",
+            f"运行时长: {hours:02d}:{mins:02d}:{secs:02d}",
+            f"主循环轮次: {s.get('iterations', 0)}",
+            f"识别福袋: {s.get('fudai_found', 0)} | 参与抽奖: {s.get('participated', 0)}",
+            f"中奖: {s.get('wins', 0)} | 未中奖: {s.get('no_wins', 0)} | 优惠券: {s.get('coupons', 0)}",
+            f"跳过(不想要): {s.get('skipped_unwanted', 0)} | 跳过(倒计时): {s.get('skipped_countdown', 0)} | 参与失败: {s.get('failed_participations', 0)}",
+            f"切换直播间: {s.get('room_switches', 0)} | 触发人机验证: {s.get('robot_verifications', 0)}",
+            "==================================",
+        ]
+        return "\n".join(lines)
 
     def close(self):
         """恢复标准输出并关闭日志文件"""
@@ -180,19 +266,20 @@ class fudai_analyse:
             with Image.open(pic_path) as img:
                 img_rgba = img.convert('RGBA')
                 pix = img_rgba.load()
+                w, h = img_rgba.size
                 # 参考分辨率坐标到实际像素坐标的换算
-                x_pix = x * self.resolution_ratio_x // 1080
+                x_pix, _ = self._clamp_xy(x * self.resolution_ratio_x // 1080, 0, w, h)
                 start_y, end_y = y_range
                 step = -5 if start_y > end_y else 5
                 # 初始化第一个像素作为参考
                 y_prev = start_y
-                y_prev_pix = y_prev * self.resolution_ratio_y // 2400
+                _, y_prev_pix = self._clamp_xy(0, y_prev * self.resolution_ratio_y // 2400, w, h)
                 r_prev, g_prev, b_prev, _ = pix[x_pix, y_prev_pix]
                 last_match_y = y_prev
                 # 从起始y向终止y遍历（不包含终止边界超出）
                 y = y_prev + step
                 while (step < 0 and y >= end_y) or (step > 0 and y <= end_y):
-                    y_pix = y * self.resolution_ratio_y // 2400
+                    _, y_pix = self._clamp_xy(0, y * self.resolution_ratio_y // 2400, w, h)
                     r, g, b, _ = pix[x_pix, y_pix]
 
                     if abs(r - r_prev) <= 5 and abs(g - g_prev) <= 5 and abs(b - b_prev) <= 5:
@@ -205,8 +292,12 @@ class fudai_analyse:
                         # print(f"找到福袋详情顶部纵坐标：{last_match_y}")
                         # 二次验证last_match_y是否有效
                         while last_match_y <= start_y:
-                            y_verify_pix = last_match_y * self.resolution_ratio_y // 2400
-                            x_verify_pix = 90 * self.resolution_ratio_x // 1080
+                            x_verify_pix, y_verify_pix = self._clamp_xy(
+                                90 * self.resolution_ratio_x // 1080,
+                                last_match_y * self.resolution_ratio_y // 2400,
+                                w,
+                                h,
+                            )
                             try:
                                 # 重新获取当前last_match_y位置的像素RGB值
                                 r_current, g_current, b_current, _ = pix[x_pix, y_verify_pix]
@@ -301,6 +392,7 @@ class fudai_analyse:
                 with Image.open(pic_path) as pic:
                     pic_new = pic.convert('RGBA')
                     pix = pic_new.load()
+                    w, h = pic_new.size
                 # 颜色范围
                 color_ranges = {
                     'r': (183, 193),
@@ -310,11 +402,15 @@ class fudai_analyse:
                 # 检查每个x坐标
                 for base in [0, 126, 126 * 2, 126 * 3]:
                     for x in range(33+base, 52+base):
-                        x_pos = x * self.resolution_ratio_x // 1080
                         if self.y_pianyi != 0:
                             # 检查三种偏移值的情况
                             for y_offset in [0, self.y_pianyi, -self.y_pianyi]:
-                                y_pos = (403 + y_offset) * self.resolution_ratio_y // 2400
+                                x_pos, y_pos = self._clamp_xy(
+                                    x * self.resolution_ratio_x // 1080,
+                                    (403 + y_offset) * self.resolution_ratio_y // 2400,
+                                    w,
+                                    h,
+                                )
                                 pixel_color = pix[x_pos, y_pos]
                                 # 检查颜色是否在指定范围内
                                 if (color_ranges['r'][0] <= pixel_color[0] <= color_ranges['r'][1] and
@@ -330,7 +426,12 @@ class fudai_analyse:
                                         self.operation.update_config_with_offsets(self.config_path, {self.device_id: y_offset})
                                     return x
                         else:
-                            y_pos = 403 * self.resolution_ratio_y // 2400
+                            x_pos, y_pos = self._clamp_xy(
+                                x * self.resolution_ratio_x // 1080,
+                                403 * self.resolution_ratio_y // 2400,
+                                w,
+                                h,
+                            )
                             pixel_color = pix[x_pos, y_pos]
                             # 检查颜色是否在指定范围内
                             if (color_ranges['r'][0] <= pixel_color[0] <= color_ranges['r'][1] and
@@ -478,11 +579,12 @@ class fudai_analyse:
         return False
 
     def deal_swipe_robot_analyse(self, distance=400):
-        """处理滑动图片的人机验证"""
+        """处理滑动图片的人机验证（修正非 1080p 分辨率下的双重缩放问题）。"""
         if distance:
-            targetx = (222 + distance) * self.resolution_ratio_x // 1080
+            distance_ref = int(round(distance * 1080 / max(1, self.resolution_ratio_x)))
         else:
-            targetx = 622 * self.resolution_ratio_x // 1080
+            distance_ref = 400
+        targetx = 222 + distance_ref
         self.swipe(222, 1444, targetx, 1444, 300)
         print("滑轨滑动{}距离解锁人机验证".format(distance))
         self.operation.delay(1)
@@ -535,6 +637,8 @@ class fudai_analyse:
             # 如果没有验证，直接返回
             if not robot_result:
                 return True
+            if self.last_stats is not None:
+                self.last_stats['robot_verifications'] = self.last_stats.get('robot_verifications', 0) + 1
                 
             # 获取对应的处理函数并执行
             handler = verification_handlers.get(robot_result)
@@ -647,13 +751,13 @@ class fudai_analyse:
             self.operation.get_screenshot(self.device_id)
             if self.check_in_zhibo_list():
                 current_hour = self.operation.get_current_hour()
-                if 1 <= current_hour <= 7:
+                if self._is_night_rest_hour(current_hour):
                     print("等待10分钟继续检查")
                     self.operation.delay(600)  # 等待10分钟继续检查
                 else:
-                    if self.device_id == "000002f4ad09ad6e":
+                    if self._should_check_stop_charging():
                         if self.check_stop_charging():
-                            self.operation.click(self.device_id, 540, 2153)
+                            self.click(540, 2153)
                     if self.reflash_zhibo():  # 刷新直播间列表
                         if current_hour > 7:  # 如果当前时间已经早上8点多了，一定有直播间了
                             self.click(290, 490)  # 点击第一个直播间
@@ -686,9 +790,9 @@ class fudai_analyse:
                 print("点击打开直播间的列表")
                 self.operation.delay(2)
             else:
-                if self.device_id == "000002f4ad09ad6e":
+                if self._should_check_stop_charging():
                     if self.check_stop_charging():
-                        self.operation.click(self.device_id, 540, 2153)
+                        self.click(540, 2153)
                 print("当前页面不在直播间,等待10分钟后再检查")
                 self.operation.delay(600)  # 等待10分钟继续检查
 
@@ -700,9 +804,14 @@ class fudai_analyse:
         with Image.open(pic1_path) as pic:
             pic_new = pic.convert('RGBA')
             pix = pic_new.load()
-            if pix[290 * self.resolution_ratio_x // 1080, 490 * self.resolution_ratio_y // 2400][0] == 255 and \
-                    pix[290 * self.resolution_ratio_x // 1080, 490 * self.resolution_ratio_y // 2400][1] == 255 and \
-                    pix[290 * self.resolution_ratio_x // 1080, 490 * self.resolution_ratio_y // 2400][2] == 255:
+            w, h = pic_new.size
+            px, py = self._clamp_xy(
+                290 * self.resolution_ratio_x // 1080,
+                490 * self.resolution_ratio_y // 2400,
+                w,
+                h,
+            )
+            if pix[px, py][0] == 255 and pix[px, py][1] == 255 and pix[px, py][2] == 255:
                 print('直播间列表为空')
                 return False
             print('直播间列表存在直播的内容')
@@ -952,15 +1061,23 @@ class fudai_analyse:
 
     def deal_battery_level(self, max_checks=None):
         """针对电量不足的情况做处理"""
+        min_level = int(self.settings.get("min_battery_level", 30))
+        wait_seconds = self.settings.get("low_battery_wait_seconds", 1800)
         checks = 0
-        while self.operation.get_ballery_level(self.device_id) < 30:
+        while True:
+            try:
+                level = self.operation.get_ballery_level(self.device_id)
+            except (ValueError, OSError) as exc:
+                print(f"读取设备电量失败，跳过本轮电量检查: {exc}")
+                return True
+            if level >= min_level:
+                return True
             checks += 1
-            print("设备电量较低，退出到直播列表，等待电量恢复后继续挂机")
+            print(f"设备电量较低({level}% < {min_level}%)，退出到直播列表，等待{wait_seconds}秒后继续挂机")
             self.back_to_zhibo_list()
-            self.operation.delay(1800)  # 挂机30分钟
+            self.operation.delay(wait_seconds)
             if max_checks is not None and checks >= max_checks:
                 return False
-        return True
 
     def check_stop_charging(self):
         """针对vivo设备，判断长时间连接弹出停止充电的弹窗"""
@@ -993,30 +1110,45 @@ class fudai_analyse:
         def initialize():
             """初始化参数"""
             self.device_id = device_id
+            self.device_info = self.operation.get_device_info(self.device_id)
             self.resolution_ratio_x, self.resolution_ratio_y = self.operation.get_device_resolution(self.device_id)
             self.y_pianyi = self.find_y_offset()
-            return {
+            stats_dict = {
                 'wait_times': 0,  # 当前直播间的等待次数
                 'swipe_times': 0,  # 向上滑动的次数
-                'fudai_not_open_times': 0  # 无法打开福袋的次数
+                'fudai_not_open_times': 0,  # 无法打开福袋的次数
+                'iterations': 0,
+                'fudai_found': 0,
+                'participated': 0,
+                'wins': 0,
+                'no_wins': 0,
+                'coupons': 0,
+                'skipped_unwanted': 0,
+                'skipped_countdown': 0,
+                'failed_participations': 0,
+                'room_switches': 0,
+                'robot_verifications': 0,
+                'start_time': self.operation.now_time(),
             }
+            self.last_stats = stats_dict
+            return stats_dict
 
         def handle_night_time(current_hour):
             """处理凌晨时间段"""
-            if 1 <= current_hour <= 7:
-                # self.back_to_zhibo_list()
+            if self._is_night_rest_hour(current_hour):
                 self.operation.stop_douyin_app(self.device_id)
-                wait_time = 8-current_hour
-                print(f"已经凌晨{current_hour}点了，关闭抖音，等待{wait_time}个小时")
-                self.operation.delay(3600*wait_time)
+                wait_hours = self._night_wait_hours(current_hour)
+                print(f"已经凌晨{current_hour}点了，关闭抖音，等待{wait_hours}个小时")
+                self.operation.delay(3600 * wait_hours)
                 self.restart_and_reset()
                 return True
             return False
 
         def handle_no_fudai_time():
             """处理长时间无福袋的情况"""
-            if self.check_no_fudai_time() > 1800:  # 如果30分钟都没有福袋
-                self.operation.save_reward_pic(self.device_id)
+            reset_seconds = self.settings.get("no_fudai_reset_seconds", 1800)
+            if self.check_no_fudai_time() > reset_seconds:
+                self.operation.save_debug_pic(self.device_id, tag="no_fudai")
                 self.back_to_zhibo_list()
                 self.into_zhibo_from_list()
                 return True
@@ -1026,6 +1158,7 @@ class fudai_analyse:
             """处理福袋点击"""
             if x:
                 stats['wait_times'] = 0
+                stats['fudai_found'] += 1
                 self.click(x + 25, 430 + self.y_pianyi)
                 print("点击打开福袋详情")
                 self.operation.delay(3)
@@ -1038,6 +1171,7 @@ class fudai_analyse:
                 self.swipe(760, 1600, 760, 800, 200)
                 print("上划切换直播间")
                 stats['swipe_times'] += 1
+                stats['room_switches'] += 1
             else:
                 print("已切换10个直播间，退出返回直播列表")
                 self.operation.click_back(self.device_id)
@@ -1047,6 +1181,7 @@ class fudai_analyse:
                     print("点击打开直播间列表")
                 self.into_zhibo_from_list()
                 stats['swipe_times'] = 0
+                stats['room_switches'] += 1
             self.operation.delay(5)
             return True
 
@@ -1056,6 +1191,7 @@ class fudai_analyse:
                 self.back_to_zhibo_list()
                 self.into_zhibo_from_list()
                 stats['swipe_times'] = 0
+                stats['room_switches'] += 1
                 self.operation.delay(5)
                 return True
             return False
@@ -1070,17 +1206,19 @@ class fudai_analyse:
 
         def handle_wait_time(stats):
             """处理等待时间的情况"""
-            if stats['wait_times'] >= 4:
+            max_rounds = int(self.settings.get("no_fudai_wait_rounds_before_switch", 4))
+            if stats['wait_times'] >= max_rounds:
                 if stats['swipe_times'] < 10:
                     self.swipe(760, 1600, 760, 800, 200)
-                    print("直播间等待2分钟无福袋，上划切换直播间")
+                    print("直播间长时间无福袋，上划切换直播间")
                     stats['swipe_times'] += 1
                 else:
-                    print("直播间等待2分钟无福袋，退出返回直播列表")
+                    print("直播间长时间无福袋，退出返回直播列表")
                     self.back_to_zhibo_list()
                     self.into_zhibo_from_list()
                     stats['swipe_times'] = 0
                 stats['wait_times'] = 0
+                stats['room_switches'] += 1
                 self.operation.delay(5)
                 return True
             return False
@@ -1094,14 +1232,12 @@ class fudai_analyse:
         def handle_fudai_content(x, stats, fudai_content_text, current_hour):
             """处理福袋内容"""
             if self.check_contain(fudai_content_text, current_hour):
+                stats['skipped_unwanted'] += 1
                 self.click(x + 45, 430)
                 print("点击小福袋位置，关闭福袋详情")
                 self.operation.delay(1)
                 print("直播间福袋内容不理想")
                 handle_switch_live_room(stats)
-                # self.swipe(760, 1600, 760, 800, 200)
-                # stats['swipe_times'] += 1
-                # self.operation.delay(6)
                 return True
             return False
 
@@ -1131,12 +1267,12 @@ class fudai_analyse:
             self.operation.delay(2)
             return None
 
-        def handle_lucky_draw(x):
+        def handle_lucky_draw(x, stats):
             """处理抽奖结果"""
-            # 检查抽奖结果
             result = self.check_lucky_draw_result()
             if result:
                 if result == 1:
+                    stats['no_wins'] += 1
                     self.click(540, 1270)
                     print("没有抽中，点击：我知道了，关闭弹窗")
                     self.operation.delay(5)
@@ -1148,6 +1284,7 @@ class fudai_analyse:
                         self.operation.delay(2)
                     return True
                 elif result == 2:
+                    stats['coupons'] += 1
                     self.click(540, 1270)
                     print("没有抽中但获得优惠券，点击：领取并使用，关闭弹窗")
                     self.operation.delay(2)
@@ -1156,10 +1293,12 @@ class fudai_analyse:
                     self.operation.delay(1)
                     return True
                 elif result == 3:  # 其他情况
+                    stats['no_wins'] += 1
                     print("没有抽中但交互按钮未知，等待5秒后继续")
                     self.operation.delay(5)
                     return False
                 else:  # 中奖了
+                    stats['wins'] += 1
                     print(f"抽中奖品，开始领取，奖品确认按钮y坐标为：{result}")
                     self.get_reward(result)
                     return True
@@ -1168,37 +1307,42 @@ class fudai_analyse:
         def handle_countdown_check(x, stats, lastsecond, needswitch, wait_minutes):
             """处理倒计时检查"""
             if lastsecond < 15 and needswitch:
+                stats['skipped_countdown'] += 1
                 self.click(x + 45, 430)
                 print("点击小福袋位置，关闭福袋详情")
                 self.operation.delay(1)
-                if needswitch:
-                    self.swipe(760, 1600, 760, 800, 200)
-                    print("抽奖倒计时时间小于15秒，不参与，上划切换直播间")
-                    stats['swipe_times'] += 1
+                self.swipe(760, 1600, 760, 800, 200)
+                print("抽奖倒计时时间小于15秒，不参与，上划切换直播间")
+                stats['swipe_times'] += 1
+                stats['room_switches'] += 1
                 self.operation.delay(5)
                 return True
-                
+
             if needswitch and lastsecond >= 60 * wait_minutes:
+                stats['skipped_countdown'] += 1
                 self.click(x + 45, 430)
                 print(f"点击小福袋位置，关闭福袋详情")
                 self.operation.delay(1)
                 self.swipe(760, 1600, 760, 800, 200)
                 print(f"抽奖倒计时时间大于{wait_minutes}分钟，暂不参与，上划切换直播间")
                 stats['swipe_times'] += 1
+                stats['room_switches'] += 1
                 self.operation.delay(5)
                 return True
             return False
 
         def handle_failed_participation(stats):
             """处理参与失败的情况"""
+            stats['failed_participations'] += 1
             self.swipe(760, 1600, 760, 800, 200)
             print("参与抽奖失败，上划切换直播间")
             stats['swipe_times'] += 1
+            stats['room_switches'] += 1
             self.operation.delay(5)
 
         def handle_after_draw(x, stats, needswitch):
             """处理抽奖后的情况"""
-            have_clicked_no_award = handle_lucky_draw(x)
+            have_clicked_no_award = handle_lucky_draw(x, stats)
             if have_clicked_no_award:
                 if not needswitch:
                     self.operation.random_delay(180, 420)
@@ -1207,6 +1351,7 @@ class fudai_analyse:
                     self.swipe(760, 1600, 760, 800, 200)
                     print("完成本次抽奖，上划切换直播间")
                     stats['swipe_times'] += 1
+                    stats['room_switches'] += 1
                     self.operation.delay(5)
                     return True
             return False
@@ -1220,6 +1365,7 @@ class fudai_analyse:
             ):
                 return stats
             iterations += 1
+            stats['iterations'] = iterations
             self.deal_battery_level()
             current_hour = self.operation.get_current_hour()
             # 检查各种情况
@@ -1239,9 +1385,10 @@ class fudai_analyse:
                 continue
             elif handle_live_room_list(stats):
                 continue
-            elif handle_wait_time(stats):
-                continue
             else:
+                stats['wait_times'] += 1
+                if handle_wait_time(stats):
+                    continue
                 print("直播间暂无福袋，等待60S")
                 self.operation.delay(60)
                 continue
@@ -1252,22 +1399,23 @@ class fudai_analyse:
             countdown_result = handle_countdown(x, stats, time_text)
             if countdown_result is None:
                 continue
-                
+
             lastsecond, future_timestamp = countdown_result
-            
+
             # 检查倒计时时间
             if handle_countdown_check(x, stats, lastsecond, needswitch, wait_minutes):
                 continue
-                
+
             # 参与抽奖
             if not self.attend_choujiang():
                 handle_failed_participation(stats)
                 continue
-                
+            stats['participated'] += 1
+
             # 等待开奖
             print(f"等待{lastsecond+5}秒后开奖")
             self.operation.delay(lastsecond + 5)
-            
+
             # 处理开奖结果和后续操作
             if handle_after_draw(x, stats, needswitch):
                 continue

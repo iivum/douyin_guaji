@@ -110,12 +110,28 @@ def check_prereqs(repo_root):
     except Exception as exc:
         add("cjk_font_freetype", False, str(exc))
 
+    try:
+        import config_manager
+
+        add("config_manager", True, "config_manager.py imported OK")
+    except Exception as exc:
+        add("config_manager", False, str(exc))
+        config_manager = None
+
     cfg_path = os.path.join(repo_root, "config.json")
     try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        ok_cfg = all(k in cfg for k in ("contains_want", "contains_not_want", "video_comment", "device_offsets"))
-        add("config_json", ok_cfg, cfg_path if ok_cfg else "Missing required config keys")
+        if config_manager is not None:
+            res = config_manager.validate_config(cfg_path)
+            ok_cfg = bool(res["ok"])
+            detail = cfg_path if ok_cfg else "; ".join(res["errors"])
+            if ok_cfg and res.get("warnings"):
+                detail += f" (warnings: {'; '.join(res['warnings'])})"
+            add("config_json", ok_cfg, detail)
+        else:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            ok_cfg = all(k in cfg for k in ("contains_want", "contains_not_want", "video_comment", "device_offsets"))
+            add("config_json", ok_cfg, cfg_path if ok_cfg else "Missing required config keys")
     except Exception as exc:
         add("config_json", False, str(exc))
 

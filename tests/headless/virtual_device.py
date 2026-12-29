@@ -37,6 +37,10 @@ class VirtualAndroidDevice:
         self,
         serial="TESTDEV12345",
         model="VirtualPhone",
+        manufacturer="Xiaomi",
+        brand="xiaomi",
+        adb_state="device",
+        override_size=None,
         width=1080,
         height=2400,
         y_offset=0,
@@ -56,6 +60,10 @@ class VirtualAndroidDevice:
     ):
         self.serial = serial
         self.model = model
+        self.manufacturer = manufacturer
+        self.brand = brand
+        self.adb_state = adb_state
+        self.override_size = override_size
         self.width = int(width)
         self.height = int(height)
         self.y_offset = int(y_offset)
@@ -78,6 +86,7 @@ class VirtualAndroidDevice:
         self.sdcard = {}
         self.action_log = []
         self.typed_texts = []
+        self.raw_typed_texts = []
         self.sent_comments = []
         self.likes_count = 0
         self.fail_next_screencap = False
@@ -293,7 +302,11 @@ class VirtualAndroidDevice:
     def get_wm_size_output(self) -> str:
         if self.malformed_wm_size:
             return "Unknown display configuration\n"
-        return f"Physical size: {self.width}x{self.height}\n"
+        out = f"Physical size: {self.width}x{self.height}\n"
+        if self.override_size is not None:
+            ow, oh = self.override_size
+            out += f"Override size: {ow}x{oh}\n"
+        return out
 
     def get_battery_output(self) -> str:
         return f"Current Battery Service state:\n  level: {self.battery_level}\n"
@@ -505,11 +518,13 @@ class VirtualAndroidDevice:
                     self.scene = "LIVE_ROOM"
         self._record("keyevent", code=code)
 
-    def input_text(self, text: str):
+    def input_text(self, text: str, raw_text: Optional[str] = None):
         self.typed_texts.append(text)
+        if raw_text is not None:
+            self.raw_typed_texts.append(raw_text)
         if self.scene == "HOMEPAGE_COMMENT":
             self._comment_typed = True
-        self._record("input_text", text=text)
+        self._record("input_text", text=text, raw_text=raw_text)
 
     def am_start(self, component: str):
         if component == self.activity_name or component.startswith(self.package_name + "/"):

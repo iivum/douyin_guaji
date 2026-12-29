@@ -18,8 +18,108 @@ pip install pillow paddlepaddle paddleocr numpy
   7.1.如果自动找的偏移值不对，支持在config文件中自己填写/修改偏移值  
 8.基本上大部分问题，都能从这篇文章找到答案和建议：https://www.bilibili.com/opus/1104972369516036117  
 
+## 快速开始（V4.4+ CLI 与配置增强）
+
+### 环境与依赖
+- **Python**：建议 `Python 3.10+`
+- **安装依赖**（同时兼容 PaddleOCR 2.x 与 3.x）：
+  ```bash
+  pip install -r requirements.txt
+  ```
+- **跨平台 ADB 自动发现**（支持 Windows / macOS / Linux），查找优先级如下：
+  1. 命令行参数 `--adb-bin <路径>`
+  2. 环境变量 `DOUYIN_ADB_BIN`
+  3. 系统 `PATH` 中的 `adb`
+  4. `ANDROID_HOME`、`ANDROID_SDK_ROOT`、`~/Android/Sdk`、`~/Library/Android/sdk`、`%LOCALAPPDATA%\Android\Sdk`、`/opt/android-sdk` 下的 `platform-tools/adb`（Windows 为 `adb.exe`）
+
+### 常用命令
+1. **环境自检与设备查看**（支持 USB、WiFi `IP:port`、Android 11+ 无线调试 mDNS 与模拟器，并对 `unauthorized` / `offline` 设备给出中文排查提示）：
+   ```bash
+   python douyin_guaji.py --doctor
+   python douyin_guaji.py --list-devices
+   ```
+   > `--doctor` 将缺失的 `numpy`、`paddleocr`、已连接设备及 `config.json` 占位文本标记为 `WARN`（而非 `FAIL`），方便无真机环境下检查基础环境、配置文件与 ADB 是否就绪。
+2. **创建或无损升级 `config.json`**（保留已有奖品词、评论词与设备偏移值，自动补齐缺失的 `device_nicknames` 与 `settings`）：
+   ```bash
+   python douyin_guaji.py --init-config
+   ```
+3. **启动挂机**（支持交互式向导、参数直连、无参兼容旧版运行；运行时按 `Ctrl+C` 可安全停止并输出会话统计摘要）：
+   ```bash
+   python douyin_guaji.py --interactive
+   python douyin_guaji.py --device <设备序列号> --switch --wait-minutes 10
+   python douyin_guaji.py --no-switch --log-dir logs
+   ```
+
+### 命令行参数一览
+
+| 参数 | 说明 |
+| --- | --- |
+| `-d`, `--device <SERIAL>` | 指定设备序列号（USB、WiFi `IP:port` 或无线调试 mDNS 名称） |
+| `--switch` / `--no-switch` | 开启自动切换直播间 / 关闭自动切换（守房模式，二选一） |
+| `-w`, `--wait-minutes <N>` | 切换模式下允许等待的最大倒计时分钟数（须为大于 0 的整数） |
+| `-c`, `--config <PATH>` | 自定义 `config.json` 路径 |
+| `--log-dir <DIR>` | 日志文件保存目录（默认读取 `settings.log_dir`，缺省 `logs`） |
+| `--no-log` | 本次运行不写入日志文件 |
+| `--adb-bin <PATH>` | 指定 `adb` 可执行文件路径 |
+| `--list-devices` | 列出所有 ADB 设备、状态、昵称、品牌型号、分辨率与电量后退出 |
+| `--doctor` | 执行 Python、Pillow、numpy、PaddleOCR、配置、ADB 与设备自检后退出 |
+| `--init-config` | 创建或无损升级 `config.json` 后退出 |
+| `-i`, `--interactive` | 启动交互式配置向导（支持默认回车确认与取消） |
+| `--max-iterations <N>` | 最多执行 `N` 轮主循环后自动退出（便于试运行与测试） |
+| `-V`, `--version` | 显示版本号（`douyin_guaji V4.4+`）并退出 |
+
+### `config.json` 配置说明
+
+`config_manager.py` 完全兼容旧版 4 字段（`contains_want`、`contains_not_want`、`video_comment`、`device_offsets`）配置，缺失字段会在运行时自动与默认值合并；若 JSON 语法有误，会明确提示**文件路径、行号与列号**。
+
+**顶层字段：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `contains_want` | `string[]` | 想要的福袋奖品关键词 |
+| `contains_not_want` | `string[]` | 不想要的福袋奖品关键词 |
+| `video_comment` | `string[]` | 刷视频活跃时随机发送的评论内容 |
+| `device_offsets` | `object` | `{ "<设备序列号>": <y轴偏移整数> }`，首次识别后自动保存 |
+| `device_nicknames` | `object` | `{ "<设备序列号>": "<自定义昵称>" }`，用于设备列表、启动横幅与统计摘要显示 |
+| `settings` | `object` | 运行参数配置（见下表） |
+
+**`settings` 默认项：**
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `need_switch` | `false` | 是否默认开启自动切换直播间 |
+| `wait_minutes` | `15` | 切换模式下最大等待倒计时（分钟，须 `> 0`） |
+| `min_battery_level` | `30` | 低电量暂停阈值（`0`–`95` 的整数百分比） |
+| `low_battery_wait_seconds` | `1800` | 低电量退出到直播列表后的等待秒数 |
+| `night_rest_enabled` | `true` | 是否启用夜间休息时段自动关闭抖音 |
+| `night_rest_start_hour` | `1` | 夜间休息起始小时（`0`–`23`） |
+| `night_rest_end_hour` | `7` | 夜间休息结束小时（`0`–`23`） |
+| `night_wake_hour` | `8` | 夜间休息恢复启动小时（`0`–`23`） |
+| `no_fudai_reset_seconds` | `1800` | 连续无福袋触发保存调试截图并重置流程的秒数 |
+| `no_fudai_wait_rounds_before_switch` | `4` | 守房模式下连续无福袋等待多少轮后切换直播间（`>= 1`） |
+| `log_dir` | `"logs"` | 默认日志保存目录 |
+| `save_logs` | `true` | 是否默认保存运行日志到文件 |
+| `stop_charging_brands` | `["vivo", "iqoo"]` | 自动检测“停止充电”弹窗的设备品牌/制造商关键词 |
+| `stop_charging_devices` | `["000002f4ad09ad6e"]` | 额外指定检测“停止充电”弹窗的设备序列号列表 |
+
+### 兼容性与运行目录说明
+- **PaddleOCR 2.x / 3.x 双兼容**：改为按需延迟加载，自动检查初始化签名并附带安装指引；调用时兼容灰度 / RGB 重试与 `.predict()`，解析时同时支持 2.x 列表与 3.x `rec_texts` / `res` / 对象格式。
+- **ADB 与多分辨率兼容**：`wm size` 优先使用 `Override size`；`input text` 按 Android 规范将空格编码为 `%s`；包名匹配优先精确选择正式版 `com.ss.android.ugc.aweme` / 极速版 `com.ss.android.ugc.aweme.lite`；修复非 `1080p` 滑块验证双重 X 缩放及停止充电弹窗未缩放点击问题；像素检测与 `cut_pic` 均自动钳制边界以兼容 `1080x1920`（16:9）等屏幕比例。
+- **目录与调试输出**：运行日志默认归档到 `logs/`（不再散落在项目根目录）；长时间无福袋的重置截图保存为 `pic/*_no_fudai.png`（不再误打印“中奖了”）；`.gitignore` 已忽略 `pic/`、`logs/`、`*.log`、`__pycache__/` 等运行产物。
+- **向后兼容**：保留 `underlying_operations()`、`fudai_analyse()`、`fudai_guaji()` 零参构造与默认运行方式，旧脚本调用无需修改。
+
+### 无设备自动化验证（4 层无头测试）
+无需安卓真机、模拟器或 PaddleOCR，即可在 Linux / macOS / Windows 上运行完整验证（详见 `.agents/skills/verify-douyin-guaji/`）：
+```bash
+python3 .agents/skills/verify-douyin-guaji/scripts/run_headless_verify.py --check-prereqs
+python3 .agents/skills/verify-douyin-guaji/scripts/run_headless_verify.py --mode quick
+python3 .agents/skills/verify-douyin-guaji/scripts/run_headless_verify.py --mode full
+python3 .agents/skills/verify-douyin-guaji/scripts/run_headless_verify.py --mode full --json
+python3 -B -W error::ResourceWarning -m unittest discover -s tests -v
+```
+
 ## 当前版本
-V4.4版本已发布  
+V4.4+（基于上游 V4.4 的交互、易用性、兼容性与无头测试增强版）  
 
 # 版本历史&预更新内容
     V1.0
@@ -163,6 +263,14 @@ V4.4版本已发布
     1.重写判定福袋详情高度的逻辑
     2.重写判定福袋详情和倒计时的方法，做到可以适配任意分辨率的手机
     3.修复报错：UnicodeEncodeError: 'gbk' codec can't encode character
+
+    V4.4+（当前分支增强）
+    1.新增配置管理模块 config_manager.py：兼容旧版 4 字段配置、JSON 报错定位行/列号、参数校验与 --init-config 无损升级；补充 requirements.txt 与 .gitignore
+    2.新增完整 CLI 与交互式向导（--device/--switch/--no-switch/--wait-minutes/--config/--log-dir/--no-log/--adb-bin/--list-devices/--doctor/--init-config/--interactive/--max-iterations/--version），支持 Ctrl+C 安全退出与会话统计摘要
+    3.增强跨平台 ADB 与设备兼容性：自动发现 adb、支持 WiFi/mDNS/模拟器、unauthorized/offline 中文指引、设备昵称显示、Override size 优先、input text 空格 %s 编码、正式版/极速版主包名优先匹配
+    4.兼容 PaddleOCR 2.x 与 3.x：按需延迟加载、签名自适应、灰度/RGB 重试、.predict() 与多格式结果解析
+    5.修复多项既有问题：非 1080p 滑块验证双重 X 缩放、守房模式 stats['wait_times'] 满 4 轮切房、移除硬编码 vivo 序列号改为品牌/配置检测、停止充电弹窗坐标按分辨率缩放、16:9 像素与裁剪边界钳制、无福袋调试图独立保存（不再误印“中奖了”）、日志默认归档 logs/
+    6.完善 4 层无安卓设备/模拟器/PaddleOCR 无头测试套件（36 项用例）与 verify-douyin-guaji 验证技能
 
 # *************以下为预更新版本内容*******************
     

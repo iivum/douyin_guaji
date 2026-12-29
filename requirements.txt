@@ -1,0 +1,5 @@
+# 核心运行依赖（同时兼容 PaddleOCR 2.x 与 3.x 接口）
+pillow>=9.0.0
+numpy>=1.21.0
+paddlepaddle>=2.5.0
+paddleocr>=2.7.0
