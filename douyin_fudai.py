@@ -31,34 +31,61 @@ class Tee(object):
 class fudai_analyse:
     """福袋抽奖相关操作类"""
 
-    def __init__(self):
+    def __init__(self, operation=None, config_path=None, log_path=None, enable_tee=True):
         self.device_id = 'xxxxxxxx'
         self.y_pianyi = 0  # 应用于不同型号手机，图标相对屏幕的高度位置有偏差
         self.resolution_ratio_x = 1080
         self.resolution_ratio_y = 2400
-        timepic = datetime.now().strftime('%Y-%m-%d-%H-%M')
-        self.log_file = open(timepic + '.log', 'w', encoding='utf-8')
-        sys.stdout = Tee(sys.stdout, self.log_file)
+        self.operation = operation if operation is not None else underlying_operations()
+        self.pic_dir = self.operation.pic_dir
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        self.config_path = config_path if config_path is not None else os.path.join(base_dir, "config.json")
+        self._orig_stdout = sys.stdout
+        self._tee = None
+        self.log_file = None
+        if enable_tee:
+            if log_path is None:
+                timepic = self.operation.clock.now().strftime('%Y-%m-%d-%H-%M')
+                log_path = timepic + '.log'
+            self.log_file = open(log_path, 'w', encoding='utf-8')
+            self._tee = Tee(sys.stdout, self.log_file)
+            sys.stdout = self._tee
         self.last_find_fudai_time = 0.0
         self.last_refresh_zhibo_list_time = 0.0
-        self.operation = underlying_operations()
-        # self.config_path = "config.json"
-        self.contains_not_want = self.operation.load_config("config.json", "contains_not_want")
-        self.contains_want = self.operation.load_config("config.json", "contains_want")
-        self.video_comments = self.operation.load_config("config.json", "video_comment")
-        self.device_offsets = self.operation.load_config("config.json", "device_offsets")
+        self.contains_not_want = self.operation.load_config(self.config_path, "contains_not_want")
+        self.contains_want = self.operation.load_config(self.config_path, "contains_want")
+        self.video_comments = self.operation.load_config(self.config_path, "video_comment")
+        offsets = self.operation.load_config(self.config_path, "device_offsets")
+        self.device_offsets = offsets if isinstance(offsets, dict) else {}
         self.current_page_type = 1
         self.page_name = {1: "直播间页", 2: "关注的正在直播列表页", 3: "个人中心关注页", 4: "订单支付完成页",
                           5: "首页-个人中心", 6: "首页-内容推荐", 7: "下单页"}
+
+    def close(self):
+        """恢复标准输出并关闭日志文件"""
+        if self._tee is not None and sys.stdout is self._tee:
+            sys.stdout = self._orig_stdout
+        self._tee = None
+        if self.log_file is not None:
+            if not self.log_file.closed:
+                self.log_file.close()
+            self.log_file = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
 
 
     def deal_robot_pic_change_color(self):
         """处理人机验证的图片，转为黑白图"""
         self.cut_pic(143, 884, 936, 1380, 'save', 'robot_verification')
-        path = os.path.dirname(__file__) + '/pic/save'
-        pic = path + '/robot_verification.png'
-        img = Image.open(pic)
-        img = img.convert('RGB')
+        path = os.path.join(self.pic_dir, 'save')
+        pic = os.path.join(path, 'robot_verification.png')
+        with Image.open(pic) as raw_img:
+            img = raw_img.convert('RGB')
         width, height = img.size
         for x in range(5, width - 40):
             for y in range(20, height - 30):
@@ -69,16 +96,16 @@ class fudai_analyse:
                     img.putpixel((x, y), (0, 0, 0))  # 白色
                 else:
                     img.putpixel((x, y), (128, 128, 128))  # 黑色
-        save_pic = path + '/robot_verification_new.png'
+        save_pic = os.path.join(path, 'robot_verification_new.png')
         img.save(save_pic)
 
     def check_robot_pic_distance(self):
         """处理人机验证的图片"""
         self.cut_pic(143, 884, 936, 1380, '', 'robot_verification')
-        path = os.path.dirname(__file__) + '/pic'
-        pic = path + '/robot_verification.png'
-        img = Image.open(pic)
-        img = img.convert('RGB')
+        path = self.pic_dir
+        pic = os.path.join(path, 'robot_verification.png')
+        with Image.open(pic) as raw_img:
+            img = raw_img.convert('RGB')
         width, height = img.size
         printed_first_result = False  # 用于记录第一个结果是否已经输出过
         printed_second_result = False  # 用于记录第二个结果是否已经输出过
@@ -105,10 +132,10 @@ class fudai_analyse:
     def deal_robot_pic(self):
         """处理人机验证的图片"""
         self.cut_pic(143, 884, 936, 1380, 'save', 'robot_verification')
-        path = os.path.dirname(__file__) + '/pic/save'
-        pic = path + '/robot_verification.png'
-        img = Image.open(pic)
-        img = img.convert('RGB')
+        path = os.path.join(self.pic_dir, 'save')
+        pic = os.path.join(path, 'robot_verification.png')
+        with Image.open(pic) as raw_img:
+            img = raw_img.convert('RGB')
         width, height = img.size
         threshold = 90  # 阈值，用于判断颜色偏差是否较大
         for x in range(5, width - 40):
@@ -147,66 +174,61 @@ class fudai_analyse:
         """找到福袋详情顶部y轴的值"""
         y_range = (1700, 800)
         x = 30
-        path = os.path.dirname(__file__) + '/pic'
-        pic_path = path + '/screenshot.png'
+        path = self.pic_dir
+        pic_path = os.path.join(path, 'screenshot.png')
         try:
-            img = Image.open(pic_path)
-            img_rgba = img.convert('RGBA')
-            pix = img_rgba.load()
-            # 参考分辨率坐标到实际像素坐标的换算
-            x_pix = x * self.resolution_ratio_x // 1080
-            start_y, end_y = y_range
-            step = -5 if start_y > end_y else 5
-            # 初始化第一个像素作为参考
-            y_prev = start_y
-            y_prev_pix = y_prev * self.resolution_ratio_y // 2400
-            r_prev, g_prev, b_prev, _ = pix[x_pix, y_prev_pix]
-            last_match_y = y_prev
-            # 从起始y向终止y遍历（不包含终止边界超出）
-            y = y_prev + step
-            while (step < 0 and y >= end_y) or (step > 0 and y <= end_y):
-                y_pix = y * self.resolution_ratio_y // 2400
-                r, g, b, _ = pix[x_pix, y_pix]
+            with Image.open(pic_path) as img:
+                img_rgba = img.convert('RGBA')
+                pix = img_rgba.load()
+                # 参考分辨率坐标到实际像素坐标的换算
+                x_pix = x * self.resolution_ratio_x // 1080
+                start_y, end_y = y_range
+                step = -5 if start_y > end_y else 5
+                # 初始化第一个像素作为参考
+                y_prev = start_y
+                y_prev_pix = y_prev * self.resolution_ratio_y // 2400
+                r_prev, g_prev, b_prev, _ = pix[x_pix, y_prev_pix]
+                last_match_y = y_prev
+                # 从起始y向终止y遍历（不包含终止边界超出）
+                y = y_prev + step
+                while (step < 0 and y >= end_y) or (step > 0 and y <= end_y):
+                    y_pix = y * self.resolution_ratio_y // 2400
+                    r, g, b, _ = pix[x_pix, y_pix]
 
-                if abs(r - r_prev) <= 5 and abs(g - g_prev) <= 5 and abs(b - b_prev) <= 5:
-                    last_match_y = y
-                    # 更新上一像素作为新的比较基准
-                    r_prev, g_prev, b_prev = r, g, b
-                    y_prev = y
-                else:
-                    # 第一次出现不符合条件，返回最后一个符合条件的y
-                    # print(f"找到福袋详情顶部纵坐标：{last_match_y}")
-                    # 二次验证last_match_y是否有效
-                    while last_match_y <= start_y:
-                        y_verify_pix = last_match_y * self.resolution_ratio_y // 2400
-                        x_verify_pix = 90 * self.resolution_ratio_x // 1080
-                        try:
-                            # 重新获取当前last_match_y位置的像素RGB值
-                            r_current, g_current, b_current, _ = pix[x_pix, y_verify_pix]
-                            # 重新获取(90, last_match_y)位置的像素RGB值
-                            r_verify, g_verify, b_verify, _ = pix[x_verify_pix, y_verify_pix]
-                            if (abs(r_verify - r_current) <= 2 and 
-                                abs(g_verify - g_current) <= 2 and 
-                                abs(b_verify - b_current) <= 2):
-                                print(f"找到最终福袋详情顶部纵坐标：{last_match_y}")
-                                return last_match_y
-                        except IndexError:
-                            # 如果坐标超出图像范围，跳出循环
-                            break
-                        last_match_y += 5
-                        # print(f"验证失败，调整last_match_y到：{last_match_y}")
-                    return last_match_y
-                y += step
-            print(f"扫描完成，最终福袋详情顶部纵坐标：{last_match_y}")
-            return last_match_y
+                    if abs(r - r_prev) <= 5 and abs(g - g_prev) <= 5 and abs(b - b_prev) <= 5:
+                        last_match_y = y
+                        # 更新上一像素作为新的比较基准
+                        r_prev, g_prev, b_prev = r, g, b
+                        y_prev = y
+                    else:
+                        # 第一次出现不符合条件，返回最后一个符合条件的y
+                        # print(f"找到福袋详情顶部纵坐标：{last_match_y}")
+                        # 二次验证last_match_y是否有效
+                        while last_match_y <= start_y:
+                            y_verify_pix = last_match_y * self.resolution_ratio_y // 2400
+                            x_verify_pix = 90 * self.resolution_ratio_x // 1080
+                            try:
+                                # 重新获取当前last_match_y位置的像素RGB值
+                                r_current, g_current, b_current, _ = pix[x_pix, y_verify_pix]
+                                # 重新获取(90, last_match_y)位置的像素RGB值
+                                r_verify, g_verify, b_verify, _ = pix[x_verify_pix, y_verify_pix]
+                                if (abs(r_verify - r_current) <= 2 and 
+                                    abs(g_verify - g_current) <= 2 and 
+                                    abs(b_verify - b_current) <= 2):
+                                    print(f"找到最终福袋详情顶部纵坐标：{last_match_y}")
+                                    return last_match_y
+                            except IndexError:
+                                # 如果坐标超出图像范围，跳出循环
+                                break
+                            last_match_y += 5
+                            # print(f"验证失败，调整last_match_y到：{last_match_y}")
+                        return last_match_y
+                    y += step
+                print(f"扫描完成，最终福袋详情顶部纵坐标：{last_match_y}")
+                return last_match_y
         except Exception as e:
             print(e)
             return None
-        finally:
-            try:
-                img.close()
-            except Exception:
-                pass
 
     def find_y_offset(self):
         """查找设备对应的偏移值"""
@@ -267,8 +289,8 @@ class fudai_analyse:
         Returns:
             int or False: 如果找到福袋，返回x坐标；否则返回False
         """
-        path = os.path.dirname(__file__) + '/pic'
-        pic_path = path + '/screenshot.png'
+        path = self.pic_dir
+        pic_path = os.path.join(path, 'screenshot.png')
         max_loops = 5  # 最大循环次数
         check_interval = 1.5  # 检查间隔时间
         for loop in range(max_loops):
@@ -276,9 +298,9 @@ class fudai_analyse:
             print(f"第{loop+1}次判定直播间是否存在福袋，共计会判定{max_loops}次")
             self.operation.get_screenshot(self.device_id)
             try:
-                pic = Image.open(pic_path)
-                pic_new = pic.convert('RGBA')
-                pix = pic_new.load()
+                with Image.open(pic_path) as pic:
+                    pic_new = pic.convert('RGBA')
+                    pix = pic_new.load()
                 # 颜色范围
                 color_ranges = {
                     'r': (183, 193),
@@ -298,16 +320,14 @@ class fudai_analyse:
                                 if (color_ranges['r'][0] <= pixel_color[0] <= color_ranges['r'][1] and
                                     color_ranges['g'][0] <= pixel_color[1] <= color_ranges['g'][1] and
                                     color_ranges['b'][0] <= pixel_color[2] <= color_ranges['b'][1]):
-                                    self.last_find_fudai_time = time.time()
+                                    self.last_find_fudai_time = self.operation.now_time()
                                     if y_offset != 0 and y_offset != self.y_pianyi:
                                         self.y_pianyi = y_offset
                                         print(f"重新调整偏移值到{y_offset}")
                                     print(f"找到福袋X坐标：{x}")
-                                    if pic:
-                                        pic.close()
                                     if self.device_id not in self.device_offsets:
-                                        self.device_offsets[self.device_id]=y_offset
-                                        self.operation.update_config_with_offsets("config.json",{self.device_id:y_offset})
+                                        self.device_offsets[self.device_id] = y_offset
+                                        self.operation.update_config_with_offsets(self.config_path, {self.device_id: y_offset})
                                     return x
                         else:
                             y_pos = 403 * self.resolution_ratio_y // 2400
@@ -316,13 +336,11 @@ class fudai_analyse:
                             if (color_ranges['r'][0] <= pixel_color[0] <= color_ranges['r'][1] and
                                     color_ranges['g'][0] <= pixel_color[1] <= color_ranges['g'][1] and
                                     color_ranges['b'][0] <= pixel_color[2] <= color_ranges['b'][1]):
-                                self.last_find_fudai_time = time.time()
+                                self.last_find_fudai_time = self.operation.now_time()
                                 print(f"找到福袋X坐标：{x}")
-                                if pic:
-                                    pic.close()
                                 if self.device_id not in self.device_offsets:
                                     self.device_offsets[self.device_id] = 0
-                                    self.operation.update_config_with_offsets("config.json", {self.device_id: 0})
+                                    self.operation.update_config_with_offsets(self.config_path, {self.device_id: 0})
                                 return x
             except Exception as e:
                 print(e)
@@ -549,13 +567,13 @@ class fudai_analyse:
 
     def reflash_zhibo(self):
         """在关注列表，下拉刷新直播间"""
-        current_time = time.time()
+        current_time = self.operation.now_time()
         wait_time = current_time - self.last_refresh_zhibo_list_time
         wait_time = round(wait_time, 1)
         if wait_time > 600:
             print("下划刷新直播间列表")
             self.swipe(760, 700, 760, 1500)
-            self.last_refresh_zhibo_list_time = time.time()
+            self.last_refresh_zhibo_list_time = self.operation.now_time()
             self.operation.delay(5)
             return True
         print("10分钟内已刷新过直播间列表，不再刷新")
@@ -619,9 +637,13 @@ class fudai_analyse:
             self.operation.delay(2)
             click_back_times += 1
 
-    def into_zhibo_from_list(self):
+    def into_zhibo_from_list(self, max_attempts=None):
         """从直播列表进入直播间"""
+        attempts = 0
         while True:
+            if max_attempts is not None and attempts >= max_attempts:
+                return False
+            attempts += 1
             self.operation.get_screenshot(self.device_id)
             if self.check_in_zhibo_list():
                 current_hour = self.operation.get_current_hour()
@@ -636,19 +658,19 @@ class fudai_analyse:
                         if current_hour > 7:  # 如果当前时间已经早上8点多了，一定有直播间了
                             self.click(290, 490)  # 点击第一个直播间
                             print("点击打开第一个直播间")
-                            break  # 跳出循环，直播间已找到
+                            return True  # 跳出循环，直播间已找到
                         elif self.check_zhibo_list_have_zhibo():  # 如果存在直播间
                             self.click(290, 490)  # 点击第一个直播间
                             print("点击打开第一个直播间")
-                            break
+                            return True
                         else:  # 如果直播列表是空的，则退出到关注列表
                             self.operation.click_back(self.device_id)
                             self.operation.delay(3)
                             print("点击退出到关注列表")
                     else:
-                        self.click(810, 490)  # 点击第一个直播间
+                        self.click(810, 490)  # 点击第2个直播间
                         print("点击打开第2个直播间")
-                        break
+                        return True
             elif self.check_zhibo_have_popup():
                 self.click(540, 1620)
                 print("点击关闭红包弹窗")
@@ -673,10 +695,9 @@ class fudai_analyse:
     def check_zhibo_list_have_zhibo(self):
         """检查直播列表是否存在直播的内容"""
         self.operation.get_screenshot(self.device_id)
-        path = os.path.dirname(__file__) + '/pic'
-        pic1_path = path + '/screenshot.png'
-        pic = Image.open(pic1_path)
-        try:
+        path = self.pic_dir
+        pic1_path = os.path.join(path, 'screenshot.png')
+        with Image.open(pic1_path) as pic:
             pic_new = pic.convert('RGBA')
             pix = pic_new.load()
             if pix[290 * self.resolution_ratio_x // 1080, 490 * self.resolution_ratio_y // 2400][0] == 255 and \
@@ -686,8 +707,6 @@ class fudai_analyse:
                 return False
             print('直播间列表存在直播的内容')
             return True
-        finally:
-            pic.close()
 
     def check_zhibo_have_popup(self):
         """判断直播间是否弹出了节假日红包弹窗"""
@@ -703,9 +722,9 @@ class fudai_analyse:
         if 3 <= self.operation.get_current_hour() <= 6:  # 如果是凌晨3-6点
             self.last_find_fudai_time = 0.00
         elif self.last_find_fudai_time == 0.00 or self.last_find_fudai_time == 0:  # 如果过了不挂机时间，把当前时间赋值给上次找到福袋的时间
-            self.last_find_fudai_time = time.time()
+            self.last_find_fudai_time = self.operation.now_time()
         if self.last_find_fudai_time > 0:
-            current_time = time.time()
+            current_time = self.operation.now_time()
             wait_time = current_time - self.last_find_fudai_time
             wait_time = round(wait_time, 1)
             if wait_time > 18000:
@@ -718,6 +737,8 @@ class fudai_analyse:
 
     def get_fudai_contain_and_countdown(self, top_y=1000):
         """截取福袋的内容和倒计时，并识别内容"""
+        if top_y is None:
+            return '', ''
         self.cut_pic(390, top_y + 265,
                      1010, top_y + 475,
                      '', 'fudai_content')
@@ -929,12 +950,17 @@ class fudai_analyse:
         self.operation.delay(30)
         print("关闭中奖提醒后等待30S")
 
-    def deal_battery_level(self):
+    def deal_battery_level(self, max_checks=None):
         """针对电量不足的情况做处理"""
+        checks = 0
         while self.operation.get_ballery_level(self.device_id) < 30:
+            checks += 1
             print("设备电量较低，退出到直播列表，等待电量恢复后继续挂机")
             self.back_to_zhibo_list()
             self.operation.delay(1800)  # 挂机30分钟
+            if max_checks is not None and checks >= max_checks:
+                return False
+        return True
 
     def check_stop_charging(self):
         """针对vivo设备，判断长时间连接弹出停止充电的弹窗"""
@@ -945,20 +971,24 @@ class fudai_analyse:
             return True
         return False
 
-    def restart_and_reset(self):
+    def restart_and_reset(self, max_retries=None):
         """重启抖音并页面复位到直播间"""
-        self.operation.start_douyin_app(self.device_id)
-        self.operation.delay(6)  # 开屏5秒广告
-        self.deal_sign_in_gold_coins()
-        self.browse_videos()
-        if self.switch_to_focus_center():
-            self.back_to_zhibo_list()
-            self.into_zhibo_from_list()
-        else:
+        attempts = 0
+        while True:
+            self.operation.start_douyin_app(self.device_id)
+            self.operation.delay(6)  # 开屏5秒广告
+            self.deal_sign_in_gold_coins()
+            self.browse_videos()
+            if self.switch_to_focus_center():
+                self.back_to_zhibo_list()
+                self.into_zhibo_from_list()
+                return True
             self.operation.stop_douyin_app(self.device_id)
-            self.restart_and_reset()
+            attempts += 1
+            if max_retries is not None and attempts >= max_retries:
+                return False
 
-    def fudai_choujiang(self, device_id="", needswitch=False, wait_minutes=15):
+    def fudai_choujiang(self, device_id="", needswitch=False, wait_minutes=15, max_iterations=None, stop_condition=None):
         """福袋抽奖主逻辑，默认不切换直播间"""
         def initialize():
             """初始化参数"""
@@ -1183,7 +1213,13 @@ class fudai_analyse:
 
         # 主循环
         stats = initialize()
+        iterations = 0
         while True:
+            if (max_iterations is not None and iterations >= max_iterations) or (
+                stop_condition is not None and stop_condition(stats, iterations)
+            ):
+                return stats
+            iterations += 1
             self.deal_battery_level()
             current_hour = self.operation.get_current_hour()
             # 检查各种情况
